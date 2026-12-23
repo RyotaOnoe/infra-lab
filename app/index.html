@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 外部通信なしの制約をブラウザ側でも強制する -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>infra-lab</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --panel:#fff; --fg:#1d232b; --sub:#5d6773; --line:#d8dde3; --accent:#2563a8; --danger:#b3261e;
+    --r4:#d7efdc; --r3:#e1ecfa; --r2:#fbeec4; --r1:#f8dcda; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171b; --panel:#1d2228; --fg:#e6e9ed; --sub:#9aa4af; --line:#333b44; --accent:#6ea8e6; --danger:#f2857e;
+      --r4:#1e3d27; --r3:#1c3150; --r2:#443a14; --r1:#48211f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  header, main { max-width:1100px; margin:0 auto; padding:12px 16px; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  h1 { font-size:20px; margin:0 auto 0 0; }
+  h2 { font-size:16px; margin:0 0 8px; }
+  h3 { font-size:14px; margin:0 0 4px; }
+  nav { display:flex; gap:4px; border-bottom:1px solid var(--line); margin-bottom:12px; flex-wrap:wrap; }
+  nav button { border:0; border-bottom:3px solid transparent; border-radius:0; background:none; }
+  nav button[aria-selected="true"] { border-bottom-color:var(--accent); font-weight:700; }
+  button, input, select, textarea { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:4px 10px; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:var(--panel); }
+  button.danger { color:var(--danger); }
+  button.armed { background:var(--danger); border-color:var(--danger); color:var(--panel); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; }
+  .row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .grow { flex:1 1 200px; min-width:0; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { padding:6px 0; border-top:1px solid var(--line); }
+  .text { overflow-wrap:anywhere; white-space:pre-wrap; }
+  .sub { color:var(--sub); font-size:12px; }
+  .cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { border:1px solid var(--line); padding:6px; vertical-align:top; text-align:left; overflow-wrap:anywhere; }
+  th { min-width:140px; }
+  td { min-width:170px; }
+  td select, td textarea { width:100%; }
+  td textarea { margin-top:4px; resize:vertical; }
+  td[data-rating="◎"] { background:var(--r4); }
+  td[data-rating="○"] { background:var(--r3); }
+  td[data-rating="△"] { background:var(--r2); }
+  td[data-rating="×"] { background:var(--r1); }
+  li.done .label { text-decoration:line-through; color:var(--sub); }
+  #notice { border-color:var(--danger); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>infra-lab</h1>
+  <button id="export" type="button">JSON書き出し</button>
+  <button id="import" type="button">JSON読み込み</button>
+  <input id="file" type="file" accept=".json,application/json" hidden>
+</header>
+<main>
+  <div id="notice" class="panel row" role="status" hidden></div>
+  <nav id="tabs" role="tablist"></nav>
+  <section id="view"></section>
+  <p class="sub">データはこのブラウザの localStorage に保存されます。業務データは入れないでください。JSONの書き出し先はリポジトリの exports/ を選んでください。</p>
+</main>
+<script>
+"use strict";
+
+const KEY = "infra-lab:v1";
+const LAYERS = ["ユーザー・エッジ", "ネットワーク", "コンピュート", "データ・ストレージ", "ミドルウェア・アプリ", "認証・セキュリティ", "監視・運用"];
+const RATINGS = ["", "◎", "○", "△", "×"];
+const CATEGORIES = ["SPOF", "境界", "制約"];
+const TABS = { components: "構成要素の台帳", compare: "要件×方式案", checks: "SPOF・境界・制約" };
+
+const emptyState = () => ({ version: 1, components: [], requirements: [], options: [], cells: {}, checks: [] });
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const cellKey = (reqId, optId) => reqId + "|" + optId;
+
+// 読み込んだJSONは信用せず、既知の形だけを取り込む。不正なら例外
+function normalize(raw) {
+  const fail = (msg) => { throw new Error(msg); };
+  const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  const str = (v, name) => typeof v === "string" ? v : fail(name + " が文字列ではありません");
+  if (!isObj(raw) || raw.version !== 1) fail("infra-lab の書き出しファイル（version 1）ではありません");
+  const list = (name, map) => {
+    if (!Array.isArray(raw[name])) fail(name + " がありません");
+    const seen = new Set();
+    return raw[name].map((item) => {
+      if (!isObj(item)) fail(name + " の要素が不正です");
+      const id = str(item.id, name + ".id");
+      if (seen.has(id)) fail(name + " の id が重複しています");
+      seen.add(id);
+      return { id, ...map(item) };
+    });
+  };
+  const state = emptyState();
+  state.components = list("components", (c) => ({
+    layer: LAYERS.includes(c.layer) ? c.layer : fail("未知のレイヤです: " + c.layer),
+    name: str(c.name, "name"), note: str(c.note, "note") }));
+  state.requirements = list("requirements", (r) => ({ name: str(r.name, "name"), note: str(r.note, "note") }));
+  state.options = list("options", (o) => ({ name: str(o.name, "name"), note: str(o.note, "note") }));
+  state.checks = list("checks", (c) => ({
+    category: CATEGORIES.includes(c.category) ? c.category : fail("未知の分類です: " + c.category),
+    text: str(c.text, "text"), done: c.done === true }));
+  if (!isObj(raw.cells)) fail("cells がありません");
+  for (const r of state.requirements) for (const o of state.options) {
+    const cell = raw.cells[cellKey(r.id, o.id)];
+    if (cell === undefined) continue;
+    if (!isObj(cell) || !RATINGS.includes(cell.rating)) fail("評価の値が不正です");
+    state.cells[cellKey(r.id, o.id)] = { rating: cell.rating, comment: str(cell.comment, "comment") };
+  }
+  return state;
+}
+
+let state = emptyState();
+let tab = "components";
+let editing = null; // 編集中の項目id
+
+function notify(message, actions = []) {
+  const box = document.getElementById("notice");
+  box.replaceChildren(el("span", { class: "grow" }, message),
+    ...actions.map(([label, fn]) => el("button", { type: "button", onclick: () => { box.hidden = true; fn(); } }, label)),
+    el("button", { type: "button", onclick: () => { box.hidden = true; } }, actions.length ? "やめる" : "閉じる"));
+  box.hidden = false;
+}
+
+function load() {
+  let text = null;
+  try {
+    text = localStorage.getItem(KEY);
+    state = text === null ? emptyState() : normalize(JSON.parse(text));
+  } catch (e) {
+    state = emptyState();
+    // 壊れたデータは次の保存で上書きされるため、先に退避する
+    try { if (text !== null) localStorage.setItem(KEY + ":broken", text); } catch (_) {}
+    notify("保存データを読み込めませんでした（" + e.message + "）。元のデータは " + KEY + ":broken に退避しました。");
+  }
+}
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch (e) { notify("保存に失敗しました（" + e.message + "）。JSON書き出しで退避してください。"); }
+}
+
+function commit() { save(); render(); }
+
+// 利用者の入力は innerHTML に渡さず、常にテキストノードとして挿入する
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== false && v !== undefined) node.setAttribute(k, v === true ? "" : v);
+  }
+  node.append(...children.flat(Infinity));
+  return node;
+}
+
+function selectBox(name, values, current, attrs = {}) {
+  const s = el("select", { name, ...attrs }, values.map((v) => el("option", { value: v }, v || "—")));
+  s.value = current;
+  return s;
+}
+
+// native の confirm はページを止めるので、2回クリックで確定する
+function deleteButton(label, onDelete) {
+  let timer;
+  const b = el("button", { type: "button", class: "danger", "aria-label": label + " を削除" }, "削除");
+  b.addEventListener("click", () => {
+    if (b.classList.contains("armed")) { clearTimeout(timer); onDelete(); return; }
+    b.classList.add("armed");
+    b.textContent = "本当に削除";
+    timer = setTimeout(() => { b.classList.remove("armed"); b.textContent = "削除"; }, 3000);
+  });
+  return b;
+}
+
+function formOf(onSubmit, ...children) {
+  return el("form", { class: "row", onsubmit: (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.target));
+    for (const k in data) data[k] = data[k].trim();
+    onSubmit(data);
+  } }, children);
+}
+
+const nameInput = (value, placeholder) => el("input", { name: "name", class: "grow", required: true, placeholder, value, "aria-label": placeholder });
+const noteInput = (value) => el("input", { name: "note", class: "grow", placeholder: "メモ（任意）", value, "aria-label": "メモ" });
+
+// 台帳・要件・方式案で共通の「表示／編集／削除」行
+function entryItem(item, fields, onDelete) {
+  if (editing === item.id) {
+    return el("li", {}, formOf((data) => {
+      if (!data.name) return;
+      Object.assign(item, data); editing = null; commit();
+    }, fields(), el("button", { class: "primary" }, "保存"),
+      el("button", { type: "button", onclick: () => { editing = null; render(); } }, "取消")));
+  }
+  return el("li", { class: "row" },
+    el("div", { class: "grow text" }, el("div", {}, item.name), item.note ? el("div", { class: "sub" }, item.note) : []),
+    el("button", { type: "button", "aria-label": item.name + " を編集", onclick: () => { editing = item.id; render(); } }, "編集"),
+    deleteButton(item.name, onDelete));
+}
+
+let lastLayer = LAYERS[0];
+
+function componentsView() {
+  const add = formOf((data) => {
+    if (!data.name) return;
+    lastLayer = data.layer;
+    state.components.push({ id: newId(), layer: data.layer, name: data.name, note: data.note });
+    commit();
+    document.querySelector("#view input[name=name]").focus();
+  }, nameInput("", "要素名"), selectBox("layer", LAYERS, lastLayer, { "aria-label": "レイヤ" }), noteInput(""),
+    el("button", { class: "primary" }, "追加"));
+
+  const layers = LAYERS.map((layer) => {
+    const items = state.components.filter((c) => c.layer === layer);
+    return el("div", { class: "panel" }, el("h3", {}, layer + "（" + items.length + "）"),
+      el("ul", {}, items.map((c) => entryItem(c,
+        () => [nameInput(c.name, "要素名"), selectBox("layer", LAYERS, c.layer, { "aria-label": "レイヤ" }), noteInput(c.note)],
+        () => { state.components = state.components.filter((x) => x.id !== c.id); commit(); }))));
+  });
+  return [el("div", { class: "panel" }, add), ...layers];
+}
+
+function axisPanel(key, title) {
+  const add = formOf((data) => {
+    if (!data.name) return;
+    state[key].push({ id: newId(), name: data.name, note: data.note });
+    commit();
+    document.querySelector("#view form[data-key=" + key + "] input[name=name]").focus();
+  }, nameInput("", title + "名"), noteInput(""), el("button", { class: "primary" }, "追加"));
+  add.dataset.key = key;
+
+  return el("div", { class: "panel" }, el("h2", {}, title), add,
+    el("ul", {}, state[key].map((item) => entryItem(item,
+      () => [nameInput(item.name, title + "名"), noteInput(item.note)],
+      () => {
+        state[key] = state[key].filter((x) => x.id !== item.id);
+        for (const k of Object.keys(state.cells)) if (k.split("|").includes(item.id)) delete state.cells[k];
+        commit();
+      }))));
+}
+
+function matrix() {
+  if (!state.requirements.length || !state.options.length) {
+    return el("p", { class: "sub" }, "要件と方式案を1件以上登録すると比較表が表示されます。");
+  }
+  const head = el("tr", {}, el("th", {}, "要件 ＼ 方式案"), state.options.map((o) => el("th", { class: "text" }, o.name)));
+  const rows = state.requirements.map((r) => el("tr", {}, el("th", { class: "text" }, r.name),
+    state.options.map((o) => {
+      const key = cellKey(r.id, o.id);
+      const cell = state.cells[key] || { rating: "", comment: "" };
+      const label = r.name + " × " + o.name;
+      const td = el("td", { "data-rating": cell.rating });
+      // 再描画するとフォーカスが飛ぶので、セルは state と属性だけを更新する
+      const update = () => {
+        state.cells[key] = { rating: rating.value, comment: comment.value };
+        td.dataset.rating = rating.value;
+        save();
+      };
+      const rating = selectBox("rating", RATINGS, cell.rating, { "aria-label": label + " の評価", onchange: update });
+      const comment = el("textarea", { rows: 2, placeholder: "根拠・コメント", "aria-label": label + " のコメント", oninput: update });
+      comment.value = cell.comment;
+      td.append(rating, comment);
+      return td;
+    })));
+  return el("div", { class: "scroll" }, el("table", {}, el("thead", {}, head), el("tbody", {}, rows)));
+}
+
+function compareView() {
+  return [
+    el("div", { class: "cols" }, axisPanel("requirements", "要件"), axisPanel("options", "方式案")),
+    el("div", { class: "panel" }, el("h2", {}, "比較表"), matrix()),
+  ];
+}
+
+function checksView() {
+  return CATEGORIES.map((category) => {
+    const items = state.checks.filter((c) => c.category === category);
+    const done = () => items.filter((c) => c.done).length;
+    const heading = el("h2", {});
+    const updateHeading = () => { heading.textContent = category + "（" + done() + " / " + items.length + "）"; };
+    updateHeading();
+    const add = formOf((data) => {
+      if (!data.text) return;
+      state.checks.push({ id: newId(), category, text: data.text, done: false });
+      commit();
+      document.querySelector("#view form[data-key='" + category + "'] input").focus();
+    }, el("input", { name: "text", class: "grow", required: true, placeholder: category + " の確認項目", "aria-label": category + " の確認項目" }),
+      el("button", { class: "primary" }, "追加"));
+    add.dataset.key = category;
+
+    return el("div", { class: "panel" }, heading, add, el("ul", {}, items.map((c) => {
+      const li = el("li", { class: "row" + (c.done ? " done" : "") });
+      const box = el("input", { type: "checkbox", onchange: () => {
+        c.done = box.checked; li.classList.toggle("done", c.done); updateHeading(); save();
+      } });
+      box.checked = c.done;
+      li.append(el("label", { class: "grow row" }, box, el("span", { class: "label grow text" }, c.text)),
+        deleteButton(c.text, () => { state.checks = state.checks.filter((x) => x.id !== c.id); commit(); }));
+      return li;
+    })));
+  });
+}
+
+function render() {
+  document.getElementById("tabs").replaceChildren(...Object.entries(TABS).map(([id, label]) =>
+    el("button", { type: "button", role: "tab", "aria-selected": String(id === tab),
+      onclick: () => { tab = id; editing = null; render(); } }, label)));
+  const views = { components: componentsView, compare: compareView, checks: checksView };
+  document.getElementById("view").replaceChildren(...views[tab]());
+}
+
+async function exportJson() {
+  const stamp = new Date().toLocaleString("sv-SE", { timeZone: "Asia/Tokyo" }).replace(/[-:]/g, "").replace(" ", "-");
+  const fileName = "infra-lab-" + stamp + ".json";
+  const blob = new Blob([JSON.stringify(state, null, 2) + "\n"], { type: "application/json" });
+  // 保存ダイアログが使えれば exports/ を直接選べる。使えないブラウザはダウンロードになる
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({ id: "infra-lab", suggestedName: fileName,
+        types: [{ description: "JSON", accept: { "application/json": [".json"] } }] });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      notify("書き出しました: " + handle.name);
+      return;
+    } catch (e) {
+      if (e.name === "AbortError") return;
+    }
+  }
+  const a = el("a", { href: URL.createObjectURL(blob), download: fileName });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  notify(fileName + " をダウンロードしました。必要に応じて exports/ へ移してください。");
+}
+
+document.getElementById("export").addEventListener("click", exportJson);
+document.getElementById("import").addEventListener("click", () => document.getElementById("file").click());
+document.getElementById("file").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const next = normalize(JSON.parse(await file.text()));
+    notify("現在のデータを " + file.name + " の内容で置き換えます。元に戻せません。",
+      [["置き換える", () => { state = next; editing = null; commit(); }]]);
+  } catch (err) {
+    notify("読み込めませんでした: " + err.message);
+  }
+});
+
+// 別タブの保存を古い内容で上書きしないように追従する
+window.addEventListener("storage", (e) => { if (e.key === KEY) { load(); editing = null; render(); } });
+
+load();
+render();
+</script>
+</body>
+</html>
