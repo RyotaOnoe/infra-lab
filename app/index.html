@@ -47,6 +47,7 @@
   td[data-rating="○"] { background:var(--r3); }
   td[data-rating="△"] { background:var(--r2); }
   td[data-rating="×"] { background:var(--r1); }
+  td label { display:block; margin-top:4px; }
   li.done .label { text-decoration:line-through; color:var(--sub); }
   #notice { border-color:var(--danger); }
   [hidden] { display:none !important; }
@@ -72,9 +73,10 @@ const KEY = "infra-lab:v1";
 const LAYERS = ["ユーザー・エッジ", "ネットワーク", "コンピュート", "データ・ストレージ", "ミドルウェア・アプリ", "認証・セキュリティ", "監視・運用"];
 const RATINGS = ["", "◎", "○", "△", "×"];
 const CATEGORIES = ["SPOF", "境界", "制約"];
+const MAX_CRITERIA = 3;
 const TABS = { components: "構成要素の台帳", compare: "要件×方式案", checks: "SPOF・境界・制約" };
 
-const emptyState = () => ({ version: 1, components: [], requirements: [], options: [], cells: {}, checks: [] });
+const emptyState = () => ({ version: 1, components: [], requirements: [], options: [], criteria: [], cells: {}, checks: [] });
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const cellKey = (reqId, optId) => reqId + "|" + optId;
 
@@ -104,12 +106,20 @@ function normalize(raw) {
   state.checks = list("checks", (c) => ({
     category: CATEGORIES.includes(c.category) ? c.category : fail("未知の分類です: " + c.category),
     text: str(c.text, "text"), done: c.done === true }));
+  // 判断基準は後から足した項目なので、欠けや不正があっても全体は拒否せず、その値だけを捨てる
+  for (const c of Array.isArray(raw.criteria) ? raw.criteria : []) {
+    if (state.criteria.length >= MAX_CRITERIA) break;
+    if (!isObj(c) || typeof c.id !== "string" || !c.id || typeof c.name !== "string" || !c.name.trim()) continue;
+    if (state.criteria.some((x) => x.id === c.id)) continue;
+    state.criteria.push({ id: c.id, name: c.name, note: typeof c.note === "string" ? c.note : "" });
+  }
   if (!isObj(raw.cells)) fail("cells がありません");
   for (const r of state.requirements) for (const o of state.options) {
     const cell = raw.cells[cellKey(r.id, o.id)];
     if (cell === undefined) continue;
     if (!isObj(cell) || !RATINGS.includes(cell.rating)) fail("評価の値が不正です");
-    state.cells[cellKey(r.id, o.id)] = { rating: cell.rating, comment: str(cell.comment, "comment") };
+    state.cells[cellKey(r.id, o.id)] = { rating: cell.rating, comment: str(cell.comment, "comment"),
+      criterionId: state.criteria.some((c) => c.id === cell.criterionId) ? cell.criterionId : "" };
   }
   return state;
 }
@@ -186,7 +196,7 @@ function formOf(onSubmit, ...children) {
 }
 
 const nameInput = (value, placeholder) => el("input", { name: "name", class: "grow", required: true, placeholder, value, "aria-label": placeholder });
-const noteInput = (value) => el("input", { name: "note", class: "grow", placeholder: "メモ（任意）", value, "aria-label": "メモ" });
+const noteInput = (value, label = "メモ") => el("input", { name: "note", class: "grow", placeholder: label + "（任意）", value, "aria-label": label });
 
 // 台帳・要件・方式案で共通の「表示／編集／削除」行
 function entryItem(item, fields, onDelete) {
@@ -244,6 +254,35 @@ function axisPanel(key, title) {
       }))));
 }
 
+function criteriaPanel() {
+  const full = state.criteria.length >= MAX_CRITERIA;
+  const add = formOf((data) => {
+    if (!data.name || state.criteria.length >= MAX_CRITERIA) return;
+    state.criteria.push({ id: newId(), name: data.name, note: data.note });
+    commit();
+    document.querySelector("#view form[data-key=criteria] input[name=name]").focus();
+  }, nameInput("", "基準名"), noteInput("", "判断の目安"), el("button", { class: "primary" }, "追加"));
+  add.dataset.key = "criteria";
+  for (const field of add.elements) field.disabled = full;
+
+  return el("div", { class: "panel" }, el("h2", {}, "判断基準"),
+    el("p", { class: "sub" }, "最大" + MAX_CRITERIA + "件（" + state.criteria.length + " / " + MAX_CRITERIA + "）。目安には、何をもって◎とするかを書きます。"),
+    add, el("ul", {}, state.criteria.map((item) => entryItem(item,
+      () => [nameInput(item.name, "基準名"), noteInput(item.note, "判断の目安")],
+      () => {
+        state.criteria = state.criteria.filter((x) => x.id !== item.id);
+        // 評価とコメントは残し、根拠の指定だけを外す
+        for (const cell of Object.values(state.cells)) if (cell.criterionId === item.id) cell.criterionId = "";
+        commit();
+      }))));
+}
+
+function criteriaSummary() {
+  if (!state.criteria.length) return el("p", { class: "sub" }, "判断基準を決めると、ここに並びます");
+  return el("ul", { "aria-label": "判断基準の一覧" }, state.criteria.map((c) =>
+    el("li", { class: "text" }, el("strong", {}, c.name), c.note ? "：" + c.note : "")));
+}
+
 function matrix() {
   if (!state.requirements.length || !state.options.length) {
     return el("p", { class: "sub" }, "要件と方式案を1件以上登録すると比較表が表示されます。");
@@ -252,19 +291,22 @@ function matrix() {
   const rows = state.requirements.map((r) => el("tr", {}, el("th", { class: "text" }, r.name),
     state.options.map((o) => {
       const key = cellKey(r.id, o.id);
-      const cell = state.cells[key] || { rating: "", comment: "" };
+      const cell = state.cells[key] || { rating: "", comment: "", criterionId: "" };
       const label = r.name + " × " + o.name;
       const td = el("td", { "data-rating": cell.rating });
       // 再描画するとフォーカスが飛ぶので、セルは state と属性だけを更新する
       const update = () => {
-        state.cells[key] = { rating: rating.value, comment: comment.value };
+        state.cells[key] = { rating: rating.value, comment: comment.value, criterionId: criterion.value };
         td.dataset.rating = rating.value;
         save();
       };
       const rating = selectBox("rating", RATINGS, cell.rating, { "aria-label": label + " の評価", onchange: update });
       const comment = el("textarea", { rows: 2, placeholder: "根拠・コメント", "aria-label": label + " のコメント", oninput: update });
       comment.value = cell.comment;
-      td.append(rating, comment);
+      const criterion = el("select", { name: "criterion", "aria-label": label + " の根拠の基準", onchange: update },
+        el("option", { value: "" }, "未選択"), state.criteria.map((c) => el("option", { value: c.id }, c.name)));
+      criterion.value = cell.criterionId;
+      td.append(rating, comment, el("label", { class: "sub" }, "根拠の基準", criterion));
       return td;
     })));
   return el("div", { class: "scroll" }, el("table", {}, el("thead", {}, head), el("tbody", {}, rows)));
@@ -272,8 +314,9 @@ function matrix() {
 
 function compareView() {
   return [
+    criteriaPanel(),
     el("div", { class: "cols" }, axisPanel("requirements", "要件"), axisPanel("options", "方式案")),
-    el("div", { class: "panel" }, el("h2", {}, "比較表"), matrix()),
+    el("div", { class: "panel" }, el("h2", {}, "比較表"), criteriaSummary(), matrix()),
   ];
 }
 
